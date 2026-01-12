@@ -1,0 +1,335 @@
+#!/usr/bin/env bash
+
+# ============================================================================
+# Version
+# ============================================================================
+
+VERSION="1.0.0"
+
+set -euo pipefail
+# ============================================================================
+# Configuration
+# ============================================================================
+# Use a fixed path for the preview script for reliability
+PREVIEW_SCRIPT="/tmp/.rgfzf_preview_${USER}_$$"
+trap 'rm -f "$PREVIEW_SCRIPT"' EXIT INT TERM
+
+# ============================================================================
+# Helper Functions
+# ============================================================================
+
+show_help() {
+    cat << EOF
+rgfzf v$VERSION
+rgfzf - Ripgrep + FZF + Nvim Integration
+
+Usage: rgfzf PATTERN [PATH] [-- RG_FLAGS...]
+
+Arguments:
+  PATTERN          Search pattern (required)
+  PATH             Directory or file to search (default: current directory)
+  RG_FLAGS         Additional ripgrep flags after '--'
+
+Examples:
+  rgfzf "function" src/
+  rgfzf "TODO" . -- -i -w
+  rgfzf "class" -- --type=py -A3
+
+Key Bindings:
+  Enter            Open selected file(s) in nvim (default)
+  Ctrl-T           Open in tmux window, keep fzf open
+  Tab              Mark multiple files for opening
+  ↑/↓              Navigate results
+
+Dependencies: rg, fzf, nvim, batcat, tmux (for Ctrl-T)
+EOF
+}
+
+check_dependencies() {
+    local missing=()
+
+    command -v rg >/dev/null 2>&1 || missing+=("ripgrep (rg)")
+    command -v fzf >/dev/null 2>&1 || missing+=("fzf")
+    command -v nvim >/dev/null 2>&1 || missing+=("nvim")
+    command -v batcat >/dev/null 2>&1 || missing+=("batcat")
+
+    if [[ ${#missing[@]} -gt 0 ]]; then
+        echo "Error: Missing required dependencies:" >&2
+        printf '  - %s\n' "${missing[@]}" >&2
+        exit 1
+    fi
+}
+
+# Create preview script as a file (more reliable than exported functions)
+create_preview_script() {
+    cat > "$PREVIEW_SCRIPT" << 'PREVIEW_EOF'
+#!/usr/bin/env bash
+
+# Strip ANSI color codes
+strip_ansi() {
+    # Use a real ESC byte; works across sed implementations
+    printf '%s' "$1" | sed $'s/\x1b\\[[0-9;]*m//g'
+}
+
+file="$1"
+line="$2"
+col="$3"
+
+# Strip ANSI codes from parameters
+file="$(strip_ansi "$file")"
+line="$(strip_ansi "$line")"
+col="$(strip_ansi "$col")"
+
+# Validate inputs
+if [[ ! -f "$file" ]]; then
+    echo "File not found: $file"
+    exit 1
+fi
+
+if [[ ! "$line" =~ ^[0-9]+$ ]]; then
+    echo "Invalid line number: $line"
+    exit 1
+fi
+
+# Calculate context range
+start=$((line - 20))
+[[ $start -lt 1 ]] && start=1
+end=$((line + 20))
+
+# Show preview with batcat
+batcat --color=always \
+       --style=numbers,grid \
+       --highlight-line "$line" \
+       --line-range "${start}:${end}" \
+       "$file" 2>&1 || {
+    echo "Preview unavailable for: $file" 2>&1
+    echo "--- batcat failed; falling back to head ---" 2>&1
+    head -n 50 -- "$file" 2>&1
+    head -n 50 "$file"
+}
+PREVIEW_EOF
+    chmod +x "$PREVIEW_SCRIPT"
+}
+
+# Strip ANSI codes
+strip_ansi() {
+    echo "$1" | sed 's/\x1b\[[0-9;]*m//g'
+}
+
+# Open file(s) in nvim with cursor positioning
+open_in_nvim() {
+local selections="$1"
+    local tmpqf
+    tmpqf="$(mktemp -t nvim_qf.XXXXXX)"
+
+    # Build a quickfix file: each line must be: file:lnum:col:text
+    while IFS= read -r line; do
+        [[ -z "$line" ]] && continue
+        line=$(strip_ansi "$line")
+
+        # Parse file:line:col:...
+        local file linenum col rest
+        IFS=':' read -r file linenum col rest <<< "$line"
+
+        # Validate
+        if [[ ! "$linenum" =~ ^[0-9]+$ ]] || [[ ! "$col" =~ ^[0-9]+$ ]]; then
+            echo "Warning: Skipping invalid line: $line" >&2
+            continue
+        fi
+        if [[ ! -f "$file" ]]; then
+            echo "Warning: File not found: $file" >&2
+            continue
+        fi
+
+        # Quickfix requires a trailing "text" field. Keep the original remainder if present.
+        if [[ -n "$rest" ]]; then
+            printf '%s:%s:%s:%s\n' "$file" "$linenum" "$col" "$rest" >> "$tmpqf"
+        else
+            printf '%s:%s:%s:%s\n' "$file" "$linenum" "$col" "match" >> "$tmpqf"
+        fi
+    done <<< "$selections"
+
+    if [[ ! -s "$tmpqf" ]]; then
+        rm -f "$tmpqf"
+        echo "No valid matches to open" >&2
+        return 1
+    fi
+
+    # Nvim can't clean temp after exec, so ask nvim to delete it on exit.
+    exec nvim -q "$tmpqf" \
+        -c "autocmd VimLeavePre * call delete('$tmpqf')" \
+        -c "copen"
+}
+
+# Open in tmux window
+open_in_tmux() {
+    local selections
+
+    # If called with an argument, use it; otherwise read multi-selection from stdin
+    if [[ $# -gt 0 && -n "${1:-}" ]]; then
+        selections="$1"
+    else
+        selections="$(cat)"
+    fi
+    selections="$(strip_ansi "$selections")"
+
+    local tmpqf
+    tmpqf="$(mktemp -t nvim_qf_tmux.XXXXXX)"
+
+    # Build quickfix file: file:lnum:col:text
+    while IFS= read -r line; do
+        [[ -z "$line" ]] && continue
+        line="$(strip_ansi "$line")"
+
+        local file linenum col rest
+        IFS=':' read -r file linenum col rest <<< "$line"
+
+        if [[ ! "$linenum" =~ ^[0-9]+$ ]] || [[ ! "$col" =~ ^[0-9]+$ ]]; then
+            echo "Warning: Skipping invalid line: $line" >&2
+            continue
+        fi
+        if [[ ! -f "$file" ]]; then
+            echo "Warning: File not found: $file" >&2
+            continue
+        fi
+
+        # Make path absolute so tmux window cwd doesn't matter
+        local abs_file
+        abs_file="$(readlink -f "$file")"
+
+        if [[ -n "$rest" ]]; then
+            printf '%s:%s:%s:%s\n' "$abs_file" "$linenum" "$col" "$rest" >> "$tmpqf"
+        else
+            printf '%s:%s:%s:%s\n' "$abs_file" "$linenum" "$col" "match" >> "$tmpqf"
+        fi
+    done <<< "$selections"
+
+    if [[ ! -s "$tmpqf" ]]; then
+        rm -f "$tmpqf"
+        echo "No valid matches to open in tmux" >&2
+        return 1
+    fi
+
+    # If not in tmux, fall back to normal terminal nvim quickfix
+    if [[ -z "${TMUX:-}" ]]; then
+        nvim -q "$tmpqf" \
+            -c "autocmd VimLeavePre * call delete('$tmpqf')" \
+            -c "copen"
+        return 0
+    fi
+
+    local session window_name="rgfzf-nvim"
+    session="$(tmux display-message -p '#{session_name}')"
+
+    # If window exists, load the new quickfix list into the existing nvim
+    if tmux list-windows -t "$session" -F '#{window_name}' 2>/dev/null | grep -q "^${window_name}$"; then
+        tmux send-keys -t "$session:$window_name" Escape 2>/dev/null || true
+        tmux send-keys -t "$session:$window_name" \
+        ":call setqflist([], 'r') | cfile $tmpqf | copen | cc 1" C-m
+        tmux select-window -t "$session:$window_name"
+    else
+        # Create new window running nvim with the quickfix list
+        tmux new-window -t "$session" -n "$window_name" \
+            "nvim -q '$tmpqf' -c \"autocmd VimLeavePre * call delete('$tmpqf')\" -c copen"
+        tmux select-window -t "$session:$window_name"
+    fi
+}
+
+# Export tmux function for fzf execute binding
+export -f strip_ansi
+export -f open_in_tmux
+
+# ============================================================================
+# Main Logic
+# ============================================================================
+
+main() {
+    # Check dependencies
+    check_dependencies
+
+    # Parse arguments
+    if [[ $# -eq 0 ]] || [[ "$1" == "-h" ]] || [[ "$1" == "--help" ]]; then
+        show_help
+        exit 0
+    fi
+
+    local pattern="$1"
+    shift
+
+    local search_path="."
+    if [[ $# -gt 0 ]] && [[ "$1" != "--" ]]; then
+        search_path="$1"
+        shift
+    fi
+
+    local -a rg_flags=()
+    if [[ $# -gt 0 ]]; then
+        if [[ "$1" == "--" ]]; then
+            shift
+        fi
+        rg_flags=("$@")
+    fi
+
+    # Validate search path
+    if [[ ! -e "$search_path" ]]; then
+        echo "Error: Path does not exist: $search_path" >&2
+        exit 1
+    fi
+
+    # Create preview script
+    create_preview_script
+
+    # Build ripgrep command
+    local -a rg_cmd=(
+        rg
+        --line-number
+        --column
+        --no-heading
+        --with-filename
+        --color=always
+        --colors path:none
+        --colors line:none
+        --colors column:none
+        "${rg_flags[@]}"
+        "$pattern"
+        "$search_path"
+    )
+
+    # Run ripgrep | fzf pipeline
+    local fzf_result
+    local fzf_exit_code=0
+
+    # Build preview command - use simpler quoting that allows fzf placeholder replacement
+    fzf_result=$("${rg_cmd[@]}" 2>/dev/null | \
+        fzf --ansi \
+            --multi \
+            --delimiter ':' \
+            --preview "$PREVIEW_SCRIPT {1} {2} {3}"  \
+            --preview-window 'right:60%:border-left:wrap' \
+            --bind "ctrl-t:execute-silent(printf '%s\n' {+} | open_in_tmux)"
+            --header 'Enter: Open | Ctrl-T: Tmux | Tab: Multi-select' \
+        ) || fzf_exit_code=$?
+
+    # Handle exit codes
+    if [[ $fzf_exit_code -eq 130 ]]; then
+        echo "Cancelled"
+        exit 0
+    fi
+
+    if [[ $fzf_exit_code -eq 1 ]]; then
+        echo "No matches found for pattern: $pattern"
+        exit 1
+    fi
+
+    # Open selected files
+    if [[ -n "$fzf_result" ]]; then
+        open_in_nvim "$fzf_result"
+    fi
+}
+
+# Fast exit for version flag (no dependencies required)
+if [[ "${1:-}" == "--version" || "${1:-}" == "-v" ]]; then
+    echo "rgfzf v$VERSION"
+    exit 0
+fi
+main "$@"
