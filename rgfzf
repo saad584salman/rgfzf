@@ -306,8 +306,8 @@ main() {
             --delimiter ':' \
             --preview "$PREVIEW_SCRIPT {1} {2} {3}"  \
             --preview-window 'right:60%:border-left:wrap' \
-            --bind "ctrl-t:execute-silent(printf '%s\n' {+} | open_in_tmux)"
-            --header 'Enter: Open | Ctrl-T: Tmux | Tab: Multi-select' \
+            --bind "ctrl-t:execute-silent(printf '%s\n' {+} | open_in_tmux)" \
+            --header-label 'Enter: Open | Ctrl-T: Tmux | Tab: Multi-select' \
         ) || fzf_exit_code=$?
 
     # Handle exit codes
