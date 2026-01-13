@@ -4,7 +4,7 @@
 # Version
 # ============================================================================
 
-VERSION="1.0.1"
+VERSION="2.0.0"
 
 set -euo pipefail
 # ============================================================================
@@ -39,6 +39,8 @@ Key Bindings:
   Enter            Open selected file(s) in nvim (default)
   Ctrl-T           Open in tmux window, keep fzf open
   Tab              Mark multiple files for opening
+  Ctrl-A           Select all results
+  Ctrl-D           Deselect all results
   ↑/↓              Navigate results
 
 Dependencies: rg, fzf, nvim, batcat, tmux (for Ctrl-T)
@@ -276,10 +278,16 @@ main() {
         exit 1
     fi
 
+    # Convert search path to absolute and cd into it for relative path display
+    local original_pwd="$PWD"
+    local abs_search_path
+    abs_search_path="$(cd "$search_path" && pwd)"
+    cd "$abs_search_path"
+
     # Create preview script
     create_preview_script
 
-    # Build ripgrep command
+    # Build ripgrep command - use "." to get relative paths from search directory
     local -a rg_cmd=(
         rg
         --line-number
@@ -292,22 +300,38 @@ main() {
         --colors column:none
         "${rg_flags[@]}"
         "$pattern"
-        "$search_path"
+        "."
     )
 
-    # Run ripgrep | fzf pipeline
+    # Run ripgrep and capture output, showing only path:line:col for cleaner display
+    local rg_output
+    rg_output=$("${rg_cmd[@]}" 2>&1 | awk -F: '{print $1":"$2":"$3}') || {
+        echo "No matches found for pattern: $pattern"
+        exit 1
+    }
+
+    # Check if ripgrep returned any results
+    if [[ -z "$rg_output" ]]; then
+        echo "No matches found for pattern: $pattern"
+        exit 1
+    fi
+
+    # Run fzf with ripgrep results
     local fzf_result
     local fzf_exit_code=0
 
     # Build preview command - use simpler quoting that allows fzf placeholder replacement
-    fzf_result=$("${rg_cmd[@]}" 2>/dev/null | \
+    fzf_result=$(echo "$rg_output" | \
         fzf --ansi \
             --multi \
+            --wrap \
             --delimiter ':' \
             --preview "$PREVIEW_SCRIPT {1} {2} {3}"  \
-            --preview-window 'right:60%:border-left:wrap' \
+            --preview-window 'right:65%:border-left:wrap' \
             --bind "ctrl-t:execute-silent(printf '%s\n' {+} | open_in_tmux)" \
-            --header 'Enter: Open | Ctrl-T: Tmux | Tab: Multi-select' \
+            --bind "ctrl-a:select-all" \
+            --bind "ctrl-d:deselect-all" \
+            --header '↵:Open | ^T:Tmux | ⇥:Multi | ^A:All | ^D:None' \
         ) || fzf_exit_code=$?
 
     # Handle exit codes
